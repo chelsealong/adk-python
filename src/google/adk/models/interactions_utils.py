@@ -976,6 +976,9 @@ class _StreamState:
   fc_parts_by_index: dict[int, types.Part] = dataclasses.field(
       default_factory=dict
   )
+  function_result_steps_by_index: dict[int, FunctionResultStep] = (
+      dataclasses.field(default_factory=dict)
+  )
   web_search_queries: list[str] = dataclasses.field(default_factory=list)
   grounding_chunks: list[types.GroundingChunk] = dataclasses.field(
       default_factory=list
@@ -986,6 +989,7 @@ class _StreamState:
   search_entry_point: types.SearchEntryPoint | None = None
   # Latest usage streamed in step delta metadata.
   total_usage: Usage | None = None
+  has_parse_error: bool = False
 
 
 def _partial_part_response(
@@ -1256,12 +1260,22 @@ def _handle_text_annotation(
 
 
 def _handle_function_result(
-    delta: FunctionResultDelta, state: _StreamState, interaction_id: str | None
+    delta: FunctionResultDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int,
 ) -> LlmResponse | None:
+  step = state.function_result_steps_by_index.get(index)
+  call_id = step.call_id if step is not None else None
+  if call_id is None:
+    # The delta type declares no call_id, but older servers send one anyway.
+    extra_call_id = (delta.model_extra or {}).get('call_id')
+    if isinstance(extra_call_id, str):
+      call_id = extra_call_id
   part = types.Part(
       function_response=types.FunctionResponse(
-          id=delta.call_id or '',
-          name=delta.name,
+          id=call_id or '',
+          name=delta.name or (step.name if step is not None else None),
           response=_function_result_to_response(delta.result),
       )
   )
@@ -1303,6 +1317,9 @@ def convert_interaction_event_to_llm_response(
     LlmResponse if this event produces one, None otherwise.
   """
 
+  if state.has_parse_error:
+    return None
+
   if isinstance(event, StepStart):
 
     # Streaming function calls follow a sequence of events (https://ai.google.dev/gemini-api/docs/interactions-breaking-changes-may-2026#streaming):
@@ -1326,6 +1343,8 @@ def convert_interaction_event_to_llm_response(
           turn_complete=False,
           interaction_id=interaction_id,
       )
+    if isinstance(event.step, FunctionResultStep):
+      state.function_result_steps_by_index[event.index] = event.step
 
   elif isinstance(event, StepDelta):
     if event.metadata and event.metadata.total_usage is not None:
@@ -1356,7 +1375,7 @@ def convert_interaction_event_to_llm_response(
     elif isinstance(delta, TextAnnotationDelta):
       return _handle_text_annotation(delta, state, interaction_id)
     elif isinstance(delta, FunctionResultDelta):
-      return _handle_function_result(delta, state, interaction_id)
+      return _handle_function_result(delta, state, interaction_id, event.index)
     else:
       return _handle_unknown_delta(delta, state, interaction_id)
 
@@ -1367,18 +1386,31 @@ def convert_interaction_event_to_llm_response(
       if fc.partial_args is not None:
         arg_str = ''.join(pa.string_value or '' for pa in fc.partial_args)
 
-        args = {}
+        args: dict[str, Any] = {}
         if arg_str:
+          parse_error: str | None = None
           try:
-            args = json.loads(arg_str)
+            parsed = json.loads(arg_str)
           except json.JSONDecodeError as e:
+            parse_error = str(e)
+          else:
+            if isinstance(parsed, dict):
+              args = parsed
+            else:
+              parse_error = f'expected JSON object, got {type(parsed).__name__}'
+          if parse_error is not None:
             logger.error(
                 'Failed to parse function call args: %s. arg_str: %s',
-                e,
+                parse_error,
                 arg_str,
             )
-            fc.args = args
-            fc.partial_args = None
+            state.parts = [p for p in state.parts if p is not target_part]
+            state.fc_parts_by_index = {
+                idx: p
+                for idx, p in state.fc_parts_by_index.items()
+                if p is not target_part
+            }
+            state.has_parse_error = True
             return LlmResponse(
                 error_code='JSON_PARSE_ERROR',
                 error_message='Failed to parse function call arguments',
@@ -1946,6 +1978,7 @@ async def generate_content_via_interactions(
     stream: bool,
     *,
     service_tier: ServiceTier | str | None = None,
+    exclude_runtime_tag: bool = False,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Generate content using the interactions API.
 
@@ -1962,6 +1995,8 @@ async def generate_content_via_interactions(
     stream: Whether to stream the response.
     service_tier: Optional serving tier. ``deferred`` queues the request to run
       on off-peak capacity and cannot be combined with streaming.
+    exclude_runtime_tag: Whether the tracking headers must leave out the hosting
+      runtime tag. True when api_client targets a non-Google endpoint.
 
   Yields:
     LlmResponse objects converted from interaction responses.
@@ -2039,7 +2074,9 @@ async def generate_content_via_interactions(
   config_headers = None
   if llm_request.config and llm_request.config.http_options:
     config_headers = llm_request.config.http_options.headers
-  extra_headers = merge_tracking_headers(config_headers)
+  extra_headers = merge_tracking_headers(
+      config_headers, exclude_runtime_tag=exclude_runtime_tag
+  )
 
   async for llm_response in _create_interactions(
       api_client,
